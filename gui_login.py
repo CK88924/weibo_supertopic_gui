@@ -2,6 +2,7 @@ from PyQt5.QtCore import pyqtSignal, QUrl, QTimer
 from PyQt5.QtWidgets import QWidget, QVBoxLayout, QLabel, QMessageBox
 from PyQt5.QtWebEngineWidgets import QWebEngineView, QWebEngineProfile
 import requests
+import time
 
 # 改用微博官方 SSO 登入頁
 WEIBO_LOGIN_URL = (
@@ -10,6 +11,8 @@ WEIBO_LOGIN_URL = (
     "&url=https%3A%2F%2Fweibo.com%2F"
 )
 M_WEIBO_BASE = "https://m.weibo.cn"
+LOGIN_VALIDATE_INTERVAL_MS = 1500
+LOGIN_VALIDATE_TIMEOUT_SEC = 45
 
 
 class LoginWidget(QWidget):
@@ -28,7 +31,12 @@ class LoginWidget(QWidget):
         self.store.cookieAdded.connect(self._on_cookie_added)
 
         self._cookies = {}
-        self._login_done = False
+        self._login_completed = False
+        self._validating_login = False
+        self._validate_started_at = None
+        self._validate_timer = QTimer(self)
+        self._validate_timer.setInterval(LOGIN_VALIDATE_INTERVAL_MS)
+        self._validate_timer.timeout.connect(self._try_finish_login)
         self.view.load(QUrl(WEIBO_LOGIN_URL))
 
     def _on_cookie_added(self, cookie):
@@ -36,24 +44,46 @@ class LoginWidget(QWidget):
         value = bytes(cookie.value()).decode("utf-8", errors="ignore")
         self._cookies[name] = value
 
-        # 偵測 SUB 出現 → 視為登入，但延遲收集完整 cookies
-        if not self._login_done and name.lower() == "sub" and value:
-            self._login_done = True
-            self.store.loadAllCookies()  # 重新觸發 cookieAdded
-            QTimer.singleShot(1500, self._emit_all_cookies)
+        # SUB 可能比完整登入狀態早到，先輪詢驗證，不立刻判定失敗。
+        if not self._login_completed and name.lower() == "sub" and value:
+            self._start_login_validation()
 
-    def _emit_all_cookies(self):
-        # 驗證 cookies 是否真的有效（能拿到 UID）
-        if not self._validate_cookies(self._cookies):
-            QMessageBox.warning(
-                self, "登入失敗",
-                "已抓到 SUB cookie，但尚未完成登入。\n\n"
-                "請確認手機微博 App 已掃碼並點擊確認。"
-            )
-            self._login_done = False
+    def _start_login_validation(self):
+        if self._validating_login:
+            return
+        self._validating_login = True
+        self._validate_started_at = time.monotonic()
+        self.label.setText("已偵測到登入 cookie，等待手機確認與微博同步...")
+        self.store.loadAllCookies()
+        QTimer.singleShot(800, self._try_finish_login)
+        self._validate_timer.start()
+
+    def _try_finish_login(self):
+        if self._login_completed:
             return
 
-        # 成功才 emit
+        self.store.loadAllCookies()
+        if not self._validate_cookies(self._cookies):
+            elapsed = time.monotonic() - (self._validate_started_at or time.monotonic())
+            if elapsed < LOGIN_VALIDATE_TIMEOUT_SEC:
+                remaining = max(1, int(LOGIN_VALIDATE_TIMEOUT_SEC - elapsed))
+                self.label.setText(f"已掃碼，等待手機確認或登入同步...（剩餘 {remaining} 秒）")
+                return
+
+            self._validate_timer.stop()
+            self._validating_login = False
+            self.label.setText("登入尚未完成，請重新掃碼並在手機微博 App 點擊確認。")
+            QMessageBox.warning(
+                self, "登入失敗",
+                "已抓到 SUB cookie，但微博尚未回報有效 UID。\n\n"
+                "請重新掃碼，並確認手機微博 App 已點擊確認登入。"
+            )
+            return
+
+        self._validate_timer.stop()
+        self._validating_login = False
+        self._login_completed = True
+        self.label.setText("登入成功，正在進入主畫面...")
         self.logged_in.emit(self._cookies.copy())
 
     def _validate_cookies(self, cookies: dict) -> bool:

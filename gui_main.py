@@ -19,7 +19,7 @@ class SignWorker(QThread):
         results = []
         with WeiboClient(self.cookies) as client:
             for i, t in enumerate(self.topics):
-                ok, msg = client.sign_topic(t["id"])
+                ok, msg = client.sign_topic(t["id"], t.get("sign_scheme"), t.get("status"))
                 result = {"id": t["id"], "title": t["title"], "ok": ok, "msg": msg}
                 results.append(result)
                 self.progress.emit(i, result)
